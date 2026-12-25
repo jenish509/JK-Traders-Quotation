@@ -50,8 +50,8 @@ import java.io.IOException
 class MainActivity : ComponentActivity() {
   companion object {
     private const val PREFS_NAME = "jk_traders_quotation_prefs"
-    private const val KEY_SERVER_URL = "server_url_v2"
-    private const val DEFAULT_SERVER_URL = "https://jk-traders-quotation.onrender.com/"
+    private const val KEY_SERVER_URL = "server_url_v3"
+    private const val DEFAULT_SERVER_URL = "https://jk-traders-quotation-1.onrender.com/"
     private const val BUNDLED_APP_URL = "https://appassets.androidplatform.net/assets/index.html"
     private const val A5_WIDTH_PT = 420
     private const val A5_HEIGHT_PT = 595
