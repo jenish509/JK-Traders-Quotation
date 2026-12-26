@@ -21,6 +21,8 @@ const {
   parseCustomerBlock,
   upsertCustomer,
   filterCustomers,
+  matchCustomerSuggestions,
+  hasWrittenItem,
 } = require('../public/quotation-calc');
 
 test('computes per-item totals and grand total accurately in paise', () => {
@@ -79,7 +81,7 @@ test('increments quotation number sequentially 1 -> 2 -> 3 -> 4', () => {
 });
 
 test('static quotation server serves index.html, styles.css, app.js, and quotation-calc.js', async () => {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kashish-qtn-static-'));
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jkt-qtn-static-'));
   const server = createQuotationServer({ dataFile: path.join(tempDir, 'db.json') });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
@@ -167,7 +169,7 @@ test('manages customer directory upsert, search, and block formatting', () => {
 });
 
 test('multi-device API allocates unique sequential quotation numbers and syncs quotations & customers', async () => {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kashish-qtn-api-'));
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jkt-qtn-api-'));
   const server = createQuotationServer({ dataFile: path.join(tempDir, 'db.json') });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
@@ -247,4 +249,163 @@ test('multi-device API allocates unique sequential quotation numbers and syncs q
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('POST /api/quotations/create and Draft /api/quotations allocate numbers sequentially only on commit', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jkt-qtn-draft-'));
+  const server = createQuotationServer({ dataFile: path.join(tempDir, 'db.json') });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    const initialSync = await fetch(`${base}/api/sync`).then((r) => r.json());
+    assert.equal(initialSync.lastQuoteNo, 0);
+    assert.equal(initialSync.quotations.length, 0);
+
+    // First commit via /api/quotations/create assigns #1
+    const firstRes = await fetch(`${base}/api/quotations/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        quoteDate: '2026-12-26',
+        customerDetails: 'Asha Wear\nSurat',
+        items: [{ name: 'Gown', qty: '5', price: '200' }],
+      }),
+    }).then((r) => r.json());
+    assert.equal(firstRes.quotation.quoteNo, '1');
+    assert.equal(firstRes.lastQuoteNo, 1);
+
+    // Commit via /api/quotations with quoteNo: 'Draft' assigns #2
+    const secondRes = await fetch(`${base}/api/quotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        quoteNo: 'Draft',
+        quoteDate: '2026-12-26',
+        customerDetails: 'Meera Tex\nAhmedabad',
+        items: [{ name: 'Kurti', qty: '4', price: '300' }],
+      }),
+    }).then((r) => r.json());
+    assert.equal(secondRes.quotation.quoteNo, '2');
+    assert.equal(secondRes.lastQuoteNo, 2);
+
+    // Updating existing #1 must not increment lastQuoteNo
+    const updateFirst = await fetch(`${base}/api/quotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        quoteNo: '1',
+        quoteDate: '2026-12-26',
+        customerDetails: 'Asha Wear\nSurat',
+        items: [{ name: 'Gown', qty: '6', price: '200' }],
+      }),
+    }).then((r) => r.json());
+    assert.equal(updateFirst.quotation.quoteNo, '1');
+    assert.equal(updateFirst.lastQuoteNo, 2);
+
+    // Concurrent creates get unique #3, #4, #5
+    const concurrent = await Promise.all(
+      [1, 2, 3].map((idx) =>
+        fetch(`${base}/api/quotations/create`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            quoteDate: '2026-12-26',
+            customerDetails: `Buyer ${idx}`,
+            items: [{ name: 'Item', qty: '1', price: '100' }],
+          }),
+        }).then((r) => r.json())
+      )
+    );
+    const assigned = concurrent.map((r) => r.quotation.quoteNo).sort((a, b) => Number(a) - Number(b));
+    assert.deepEqual(assigned, ['3', '4', '5']);
+
+    const finalSync = await fetch(`${base}/api/sync`).then((r) => r.json());
+    assert.equal(finalSync.lastQuoteNo, 5);
+    assert.equal(finalSync.quotations.length, 5);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('hasWrittenItem requires at least one item name before auto-save can trigger', () => {
+  assert.equal(hasWrittenItem([]), false);
+  assert.equal(
+    hasWrittenItem([
+      { name: '', qty: '0', price: '' },
+      { name: '   ', qty: '5', price: '100' },
+    ]),
+    false
+  );
+  assert.equal(
+    hasWrittenItem([
+      { name: '', qty: '0', price: '' },
+      { name: 'Cotton Gown', qty: '0', price: '' },
+    ]),
+    true
+  );
+});
+
+test('deleting the latest saved quotation rolls back counter while deleting from between keeps remaining numbers unchanged', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jkt-qtn-delete-'));
+  const server = createQuotationServer({ dataFile: path.join(tempDir, 'db.json') });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    // Create quotations #1 through #10
+    for (let i = 1; i <= 10; i += 1) {
+      const res = await fetch(`${base}/api/quotations/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          quoteDate: '2026-12-26',
+          customerDetails: `Customer ${i}`,
+          items: [{ name: `Item ${i}`, qty: '1', price: '100' }],
+        }),
+      }).then((r) => r.json());
+      assert.equal(res.quotation.quoteNo, String(i));
+    }
+
+    // Delete #5 from between: #6..#10 keep their original numbers and counter stays at 10
+    const del5 = await fetch(`${base}/api/quotations/5`, { method: 'DELETE' }).then((r) => r.json());
+    assert.equal(del5.lastQuoteNo, 10);
+    assert.equal(del5.quotations.length, 9);
+    assert.deepEqual(
+      del5.quotations.map((q) => q.quoteNo).sort((a, b) => Number(a) - Number(b)),
+      ['1', '2', '3', '4', '6', '7', '8', '9', '10']
+    );
+
+    // Delete latest (#10): counter rolls back to 9 so next quotation starts from #10
+    const del10 = await fetch(`${base}/api/quotations/10`, { method: 'DELETE' }).then((r) => r.json());
+    assert.equal(del10.lastQuoteNo, 9);
+    const recreate10 = await fetch(`${base}/api/quotations/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        quoteDate: '2026-12-26',
+        customerDetails: 'Reuse Deleted 10',
+        items: [{ name: 'Gown', qty: '2', price: '250' }],
+      }),
+    }).then((r) => r.json());
+    assert.equal(recreate10.quotation.quoteNo, '10');
+    assert.equal(recreate10.lastQuoteNo, 10);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('matchCustomerSuggestions prioritizes initial prefix matches for customer autocomplete', () => {
+  const customers = [
+    { id: '1', name: 'Asha Textiles', address: 'Ramesh Market', phone: '9000000001' },
+    { id: '2', name: 'Ramesh Garments', address: 'Ring Road', phone: '9876543210' },
+    { id: '3', name: 'Rajkot Fashion', address: 'Station Road', phone: '9111111111' },
+  ];
+  const matches = matchCustomerSuggestions(customers, 'ram');
+  assert.equal(matches.length, 2);
+  assert.equal(matches[0].name, 'Ramesh Garments');
+  assert.equal(matches[1].name, 'Asha Textiles');
+  assert.deepEqual(matchCustomerSuggestions(customers, ''), []);
 });

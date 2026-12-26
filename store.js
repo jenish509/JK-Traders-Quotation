@@ -82,6 +82,25 @@ function createJsonStore(dataFile = DEFAULT_DATA_FILE) {
         return { quoteNo: String(next), lastQuoteNo: next };
       });
     },
+    async createCommittedQuotation(input) {
+      return enqueue(async () => {
+        const data = await readDataUnsafe();
+        const next = (data.lastQuoteNo || 0) + 1;
+        const quoteNo = String(next);
+        data.lastQuoteNo = next;
+        data.quotations = Calc.upsertQuotationHistory(data.quotations, { ...input, quoteNo });
+        const saved = data.quotations.find((q) => String(q.quoteNo) === quoteNo);
+        if (saved && input && input.deviceLabel) {
+          saved.deviceLabel = String(input.deviceLabel).trim().slice(0, 40);
+        }
+        await writeDataUnsafe(data);
+        return {
+          quotation: saved,
+          quotations: data.quotations,
+          lastQuoteNo: data.lastQuoteNo,
+        };
+      });
+    },
     async upsertQuotation(input) {
       return enqueue(async () => {
         const data = await readDataUnsafe();
@@ -111,8 +130,16 @@ function createJsonStore(dataFile = DEFAULT_DATA_FILE) {
         const data = await readDataUnsafe();
         const target = String(quoteNo || '').trim();
         data.quotations = data.quotations.filter((q) => String(q.quoteNo) !== target);
+        data.lastQuoteNo = data.quotations.reduce((mx, q) => {
+          const n = Number.parseInt(String((q && q.quoteNo) || 0), 10);
+          return Number.isFinite(n) && n > mx ? n : mx;
+        }, 0);
         await writeDataUnsafe(data);
-        return { quotations: data.quotations };
+        return {
+          quotations: data.quotations,
+          lastQuoteNo: data.lastQuoteNo,
+          deletedQuoteNo: target,
+        };
       });
     },
     async upsertCustomer(input) {
@@ -164,7 +191,7 @@ function createPostgresStore(databaseUrl) {
         grand_total_paise,
         device_label,
         updated_at
-      FROM jkt_qtn_quotations
+      FROM qtn_quotations
     `);
     const list = rows.map((r) => ({
       quoteNo: String(r.quote_no),
@@ -191,7 +218,7 @@ function createPostgresStore(databaseUrl) {
   async function listCustomers() {
     const { rows } = await pool.query(`
       SELECT id, name, address, phone, updated_at
-      FROM jkt_qtn_customers
+      FROM qtn_customers
       ORDER BY LOWER(name) ASC
     `);
     return rows.map((r) => ({
@@ -204,7 +231,7 @@ function createPostgresStore(databaseUrl) {
   }
 
   async function readMetaValue(key, client = pool) {
-    const { rows } = await client.query(`SELECT value FROM jkt_qtn_meta WHERE key = $1`, [key]);
+    const { rows } = await client.query(`SELECT value FROM qtn_meta WHERE key = $1`, [key]);
     return rows[0] ? String(rows[0].value) : '';
   }
 
@@ -218,11 +245,11 @@ function createPostgresStore(databaseUrl) {
     mode: 'postgres',
     async init() {
       await pool.query(`
-        CREATE TABLE IF NOT EXISTS jkt_qtn_meta (
+        CREATE TABLE IF NOT EXISTS qtn_meta (
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS jkt_qtn_quotations (
+        CREATE TABLE IF NOT EXISTS qtn_quotations (
           quote_no TEXT PRIMARY KEY,
           quote_date TEXT NOT NULL DEFAULT '',
           customer_details TEXT NOT NULL DEFAULT '',
@@ -235,14 +262,14 @@ function createPostgresStore(databaseUrl) {
           device_label TEXT NOT NULL DEFAULT '',
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
-        CREATE TABLE IF NOT EXISTS jkt_qtn_customers (
+        CREATE TABLE IF NOT EXISTS qtn_customers (
           id TEXT PRIMARY KEY,
           name TEXT NOT NULL,
           address TEXT NOT NULL DEFAULT '',
           phone TEXT NOT NULL DEFAULT '',
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
-        INSERT INTO jkt_qtn_meta (key, value)
+        INSERT INTO qtn_meta (key, value)
         VALUES ('last_quote_no', '0'), ('reset_epoch', '')
         ON CONFLICT (key) DO NOTHING;
       `);
@@ -258,10 +285,10 @@ function createPostgresStore(databaseUrl) {
     },
     async resetAll() {
       const resetEpoch = String(Date.now());
-      await pool.query('TRUNCATE TABLE jkt_qtn_quotations, jkt_qtn_customers');
+      await pool.query('TRUNCATE TABLE qtn_quotations, qtn_customers');
       await pool.query(
         `
-        INSERT INTO jkt_qtn_meta (key, value)
+        INSERT INTO qtn_meta (key, value)
         VALUES ('last_quote_no', '0'), ('reset_epoch', $1)
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
       `,
@@ -276,10 +303,10 @@ function createPostgresStore(databaseUrl) {
       }
       const { rows } = await pool.query(
         `
-        INSERT INTO jkt_qtn_meta (key, value)
+        INSERT INTO qtn_meta (key, value)
         VALUES ('last_quote_no', $1)
         ON CONFLICT (key) DO UPDATE
-        SET value = GREATEST(jkt_qtn_meta.value::int, EXCLUDED.value::int)::text
+        SET value = GREATEST(qtn_meta.value::int, EXCLUDED.value::int)::text
         RETURNING value::int AS last_no
       `,
         [String(parsedMin)]
@@ -288,14 +315,79 @@ function createPostgresStore(databaseUrl) {
     },
     async allocateNextQuoteNo() {
       const { rows } = await pool.query(`
-        INSERT INTO jkt_qtn_meta (key, value)
+        INSERT INTO qtn_meta (key, value)
         VALUES ('last_quote_no', '1')
         ON CONFLICT (key) DO UPDATE
-        SET value = (jkt_qtn_meta.value::int + 1)::text
+        SET value = (qtn_meta.value::int + 1)::text
         RETURNING value::int AS next_no
       `);
       const next = Number(rows[0].next_no);
       return { quoteNo: String(next), lastQuoteNo: next };
+    },
+    async createCommittedQuotation(input) {
+      const client = await pool.connect();
+      let quoteNo;
+      let nextNo;
+      try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(`
+          INSERT INTO qtn_meta (key, value)
+          VALUES ('last_quote_no', '1')
+          ON CONFLICT (key) DO UPDATE
+          SET value = (qtn_meta.value::int + 1)::text
+          RETURNING value::int AS next_no
+        `);
+        nextNo = Number(rows[0].next_no);
+        quoteNo = String(nextNo);
+        const cleanItems = Calc.sanitizeItemsForSave(input && input.items);
+        const totals = Calc.computeQuotationTotals(cleanItems);
+        const deviceLabel = String((input && input.deviceLabel) || '').trim().slice(0, 40);
+        const updatedAt = (input && input.updatedAt) || new Date().toISOString();
+
+        await client.query(
+          `
+          INSERT INTO qtn_quotations (
+            quote_no, quote_date, customer_details, customer_phone, note,
+            items_json, total_items, total_qty, grand_total_paise, device_label, updated_at
+          )
+          VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)
+          ON CONFLICT (quote_no) DO UPDATE SET
+            quote_date = EXCLUDED.quote_date,
+            customer_details = EXCLUDED.customer_details,
+            customer_phone = EXCLUDED.customer_phone,
+            note = EXCLUDED.note,
+            items_json = EXCLUDED.items_json,
+            total_items = EXCLUDED.total_items,
+            total_qty = EXCLUDED.total_qty,
+            grand_total_paise = EXCLUDED.grand_total_paise,
+            device_label = EXCLUDED.device_label,
+            updated_at = EXCLUDED.updated_at
+        `,
+          [
+            quoteNo,
+            String((input && input.quoteDate) || '').trim(),
+            String((input && input.customerDetails) || '').trim(),
+            String((input && input.customerPhone) || '').trim(),
+            String((input && input.note) || '').trim(),
+            JSON.stringify(cleanItems),
+            totals.totalItems,
+            totals.totalQty,
+            totals.grandTotalPaise,
+            deviceLabel,
+            updatedAt,
+          ]
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      const [quotations, lastQuoteNo] = await Promise.all([listQuotations(), readLastQuoteNo()]);
+      const saved = quotations.find((q) => q.quoteNo === quoteNo);
+      return { quotation: saved, quotations, lastQuoteNo };
     },
     async upsertQuotation(input) {
       const quoteNo = String((input && input.quoteNo) || '').trim();
@@ -307,7 +399,7 @@ function createPostgresStore(databaseUrl) {
 
       await pool.query(
         `
-        INSERT INTO jkt_qtn_quotations (
+        INSERT INTO qtn_quotations (
           quote_no, quote_date, customer_details, customer_phone, note,
           items_json, total_items, total_qty, grand_total_paise, device_label, updated_at
         )
@@ -349,8 +441,36 @@ function createPostgresStore(databaseUrl) {
       return { quotation: saved, quotations, lastQuoteNo };
     },
     async deleteQuotation(quoteNo) {
-      await pool.query('DELETE FROM jkt_qtn_quotations WHERE quote_no = $1', [String(quoteNo || '').trim()]);
-      return { quotations: await listQuotations() };
+      const target = String(quoteNo || '').trim();
+      const client = await pool.connect();
+      let lastQuoteNo = 0;
+      try {
+        await client.query('BEGIN');
+        await client.query(`SELECT value FROM qtn_meta WHERE key = 'last_quote_no' FOR UPDATE`);
+        await client.query('DELETE FROM qtn_quotations WHERE quote_no = $1', [target]);
+
+        const remRes = await client.query('SELECT quote_no FROM qtn_quotations');
+        lastQuoteNo = remRes.rows.reduce((mx, row) => {
+          const n = Number.parseInt(String((row && row.quote_no) || 0), 10);
+          return Number.isFinite(n) && n > mx ? n : mx;
+        }, 0);
+        await client.query(
+          `
+          INSERT INTO qtn_meta (key, value)
+          VALUES ('last_quote_no', $1)
+          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        `,
+          [String(lastQuoteNo)]
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+      const quotations = await listQuotations();
+      return { quotations, lastQuoteNo, deletedQuoteNo: target };
     },
     async upsertCustomer(input) {
       const existing = await listCustomers();
@@ -362,7 +482,7 @@ function createPostgresStore(databaseUrl) {
       if (saved) {
         await pool.query(
           `
-          INSERT INTO jkt_qtn_customers (id, name, address, phone, updated_at)
+          INSERT INTO qtn_customers (id, name, address, phone, updated_at)
           VALUES ($1, $2, $3, $4, $5)
           ON CONFLICT (id) DO UPDATE SET
             name = EXCLUDED.name,
@@ -376,7 +496,7 @@ function createPostgresStore(databaseUrl) {
       return { customer: saved, customers: await listCustomers() };
     },
     async deleteCustomer(id) {
-      await pool.query('DELETE FROM jkt_qtn_customers WHERE id = $1', [String(id || '').trim()]);
+      await pool.query('DELETE FROM qtn_customers WHERE id = $1', [String(id || '').trim()]);
       return { customers: await listCustomers() };
     },
     async close() {

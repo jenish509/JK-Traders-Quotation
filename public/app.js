@@ -8,6 +8,7 @@
   const CUSTOMERS_KEY = 'jkt_quotation_customers_v1';
   const DEVICE_LABEL_KEY = 'jkt_device_label_v1';
   const PENDING_QUOTES_KEY = 'jkt_pending_quotes_v1';
+  const PENDING_DELETES_KEY = 'jkt_pending_deletes_v1';
   const PENDING_CUSTOMERS_KEY = 'jkt_pending_customers_v1';
   const RESET_EPOCH_KEY = 'jkt_reset_epoch_v1';
 
@@ -16,10 +17,16 @@
   let editingHistoryMode = false;
   let stashedDraft = null;
   let activePreviewQuote = null;
-  let needsServerAllocation = false;
+  let currentView = 'dashboard';
+  let lastKnownQuoteNo = 0;
   let syncOnline = false;
   let serverMode = 'local-json';
   let eventSource = null;
+  let autoSaveTimer = null;
+  let autoSaveState = 'idle';
+  let activeSavePromise = null;
+  let saveDirtyAfterInFlight = false;
+  let activeDeletePromise = null;
 
   function todayDateString() {
     const d = new Date();
@@ -32,9 +39,9 @@
   function getSavedCounter() {
     try {
       const n = Number.parseInt(localStorage.getItem(COUNTER_KEY) || '', 10);
-      return Number.isFinite(n) && n > 0 ? n : 1;
+      return Number.isFinite(n) && n >= 0 ? n : 0;
     } catch {
-      return 1;
+      return 0;
     }
   }
 
@@ -68,35 +75,31 @@
     }
   }
 
-  function loadDraft() {
-    let hasRawDraft = false;
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
-          hasRawDraft = true;
-          const currentNo = String(parsed.quoteNo || getSavedCounter());
-          setSavedCounter(currentNo);
-          parsed.quoteNo = currentNo;
-          return parsed;
-        }
-      }
-    } catch {
-      // ignore storage errors
-    }
-    if (!hasRawDraft) {
-      needsServerAllocation = true;
-    }
-    const fallbackNo = String(getSavedCounter());
+  function createBlankDraftState() {
     return {
-      quoteNo: fallbackNo,
+      quoteNo: 'Draft',
       quoteDate: todayDateString(),
       customerDetails: '',
       customerPhone: '',
       note: '',
       items: [createEmptyItem(), createEmptyItem(), createEmptyItem()],
     };
+  }
+
+  function loadDraft() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0 && hasQuoteContent(parsed)) {
+          parsed.quoteNo = String(parsed.quoteNo || 'Draft');
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return createBlankDraftState();
   }
 
   const state = loadDraft();
@@ -163,30 +166,67 @@
     }
 
     const syncBadge = el('syncStatusBadge');
+    const dashSyncBadge = el('dashSyncBadge');
     const syncDot = el('syncDot');
     const modalStatus = el('deviceModalStatus');
     const modalMode = el('deviceStorageMode');
     const pendingQ = loadJsonList(PENDING_QUOTES_KEY);
+    const pendingD = loadJsonList(PENDING_DELETES_KEY);
     const pendingC = loadJsonList(PENDING_CUSTOMERS_KEY);
-    const pendingCount = pendingQ.length + pendingC.length;
+    const pendingCount = pendingQ.length + pendingD.length + pendingC.length;
 
     if (syncDot) {
       syncDot.classList.toggle('offline', !syncOnline);
     }
+    const badgeText = syncOnline
+      ? pendingCount > 0
+        ? `🟢 Syncing (${pendingCount})...`
+        : '🟢 Multi-Device Synced'
+      : pendingCount > 0
+        ? `🟡 Offline (${pendingCount} queued)`
+        : '🟡 Offline (Local)';
+    const badgeClass = syncOnline ? 'sync-badge sync-online' : 'sync-badge sync-offline';
     if (syncBadge) {
-      if (syncOnline) {
-        syncBadge.textContent = pendingCount > 0 ? `🟢 Syncing (${pendingCount})...` : '🟢 Multi-Device Synced';
-        syncBadge.className = 'sync-badge sync-online';
-      } else {
-        syncBadge.textContent = pendingCount > 0 ? `🟡 Offline (${pendingCount} queued)` : '🟡 Offline (Local)';
-        syncBadge.className = 'sync-badge sync-offline';
-      }
+      syncBadge.textContent = badgeText;
+      syncBadge.className = badgeClass;
     }
+    if (dashSyncBadge) {
+      dashSyncBadge.textContent = badgeText;
+      dashSyncBadge.className = badgeClass;
+    }
+    updateAutoSaveBadge();
     if (modalStatus) {
       modalStatus.textContent = syncOnline ? '🟢 Connected & Synced' : '🟡 Offline (Saves locally and syncs later)';
     }
     if (modalMode) {
       modalMode.textContent = serverMode === 'postgres' ? 'Neon Cloud Postgres (Anywhere)' : 'Shared Shop Wi-Fi Server';
+    }
+
+    const effectiveLast = Math.max(
+      lastKnownQuoteNo,
+      getSavedCounter(),
+      historyList.reduce((mx, h) => {
+        const n = Number.parseInt(String((h && h.quoteNo) || 0), 10);
+        return Number.isFinite(n) && n > mx ? n : mx;
+      }, 0)
+    );
+    const dashNext = el('dashNextQuoteNo');
+    if (dashNext) dashNext.textContent = `#${effectiveLast + 1}`;
+    const dashQuotes = el('dashTotalQuotes');
+    if (dashQuotes) dashQuotes.textContent = String(historyList.length);
+    const dashCusts = el('dashTotalCustomers');
+    if (dashCusts) dashCusts.textContent = String(customersList.length);
+
+    const draftBanner = el('dashDraftBanner');
+    const draftMeta = el('dashDraftMeta');
+    if (draftBanner && draftMeta) {
+      const showDraft = !editingHistoryMode && state.quoteNo === 'Draft' && hasQuoteContent(state);
+      draftBanner.classList.toggle('hidden', !showDraft);
+      if (showDraft) {
+        const dt = Calc.computeQuotationTotals(state.items);
+        const custLabel = Calc.parseCustomerBlock(state.customerDetails).name || 'No customer name';
+        draftMeta.textContent = `${custLabel} · ${dt.totalItems} items · ${Calc.formatInr(dt.grandTotalPaise)}`;
+      }
     }
   }
 
@@ -431,17 +471,28 @@
       }
       table.appendChild(tbody);
 
-      // Print Total Quantity & Grand Total ONLY at the very end when all items are done
+      // Print Total Quantity & Grand Total ONLY at the very end after a 2-line gap, in bold
       if (isLastPage) {
         const tfoot = document.createElement('tfoot');
         tfoot.className = 'items-tfoot';
+
+        const gapTr = document.createElement('tr');
+        gapTr.className = 'grand-total-gap';
+        gapTr.setAttribute('aria-hidden', 'true');
+        const gapTd = document.createElement('td');
+        gapTd.colSpan = 5;
+        gapTr.appendChild(gapTd);
+        tfoot.appendChild(gapTr);
+
         const ftr = document.createElement('tr');
         ftr.className = 'grand-total-row';
 
         const tdLabel = document.createElement('td');
         tdLabel.colSpan = 2;
         tdLabel.className = 'tfoot-label';
-        tdLabel.textContent = 'Grand Total';
+        const strongLabel = document.createElement('strong');
+        strongLabel.textContent = 'Grand Total';
+        tdLabel.appendChild(strongLabel);
 
         const tdQtyTotal = document.createElement('td');
         tdQtyTotal.className = 'num-cell';
@@ -523,7 +574,7 @@
       nameInput.setAttribute('aria-label', `Item ${index + 1} name`);
       nameInput.addEventListener('input', (e) => {
         state.items[index].name = e.target.value;
-        saveDraft();
+        markDraftEdited();
         updateSummaryOnly();
       });
       nameInput.addEventListener('keydown', (e) => {
@@ -553,7 +604,7 @@
       qtyInput.addEventListener('focus', () => qtyInput.select());
       qtyInput.addEventListener('input', (e) => {
         state.items[index].qty = e.target.value;
-        saveDraft();
+        markDraftEdited();
         updateSummaryOnly();
       });
       qtyInput.addEventListener('keydown', (e) => {
@@ -582,7 +633,7 @@
       priceInput.setAttribute('aria-label', `Item ${index + 1} price`);
       priceInput.addEventListener('input', (e) => {
         state.items[index].price = e.target.value;
-        saveDraft();
+        markDraftEdited();
         updateSummaryOnly();
       });
       priceInput.addEventListener('keydown', (e) => {
@@ -625,7 +676,7 @@
         } else {
           state.items.splice(index, 1);
         }
-        saveDraft();
+        markDraftEdited();
         renderItems();
       });
       tdAction.appendChild(removeBtn);
@@ -708,22 +759,6 @@
     }
   }
 
-  async function allocateNextQuoteNoFromServer() {
-    try {
-      const data = await apiJson('/api/counter/next', { method: 'POST', body: '{}' });
-      syncOnline = true;
-      const num = String(data.quoteNo);
-      setSavedCounter(num);
-      refreshCountsFromCurrentState();
-      return { quoteNo: num, offline: false };
-    } catch {
-      syncOnline = false;
-      const nextNo = Calc.getNextQuoteNumber(getSavedCounter());
-      setSavedCounter(nextNo);
-      refreshCountsFromCurrentState();
-      return { quoteNo: nextNo, offline: true };
-    }
-  }
 
   async function syncQuotationToServer(entry) {
     try {
@@ -776,17 +811,45 @@
   }
 
   async function flushPendingSyncQueue() {
+    const pendingDeletes = loadJsonList(PENDING_DELETES_KEY);
+    if (pendingDeletes.length > 0) {
+      const remainingDel = [];
+      for (const delNo of pendingDeletes) {
+        try {
+          await apiJson(`/api/quotations/${encodeURIComponent(String(delNo))}`, { method: 'DELETE' });
+        } catch {
+          remainingDel.push(delNo);
+        }
+      }
+      saveJsonList(PENDING_DELETES_KEY, remainingDel);
+    }
+
     const pendingQuotes = loadJsonList(PENDING_QUOTES_KEY);
     if (pendingQuotes.length > 0) {
       const remaining = [];
       for (const q of pendingQuotes) {
         try {
-          if (q.needsServerQuoteNo) {
-            const alloc = await apiJson('/api/counter/next', { method: 'POST', body: '{}' });
-            q.quoteNo = String(alloc.quoteNo);
-            delete q.needsServerQuoteNo;
+          if (q.needsServerQuoteNo || String(q.quoteNo || '').toLowerCase() === 'draft') {
+            const payload = { ...q };
+            delete payload.needsServerQuoteNo;
+            delete payload.quoteNo;
+            const res = await apiJson('/api/quotations/create', { method: 'POST', body: JSON.stringify(payload) });
+            if (
+              res &&
+              res.quotation &&
+              res.quotation.quoteNo &&
+              String(state.quoteNo || '').toLowerCase() === 'draft' &&
+              Calc.hasWrittenItem(state.items)
+            ) {
+              state.quoteNo = String(res.quotation.quoteNo);
+              if (el('quoteNoDisplay')) el('quoteNoDisplay').textContent = state.quoteNo;
+              autoSaveState = 'saved';
+              saveDraft();
+              renderPrintPages();
+            }
+          } else {
+            await apiJson('/api/quotations', { method: 'POST', body: JSON.stringify(q) });
           }
-          await apiJson('/api/quotations', { method: 'POST', body: JSON.stringify(q) });
         } catch {
           remaining.push(q);
         }
@@ -808,13 +871,47 @@
     }
   }
 
-  function saveCurrentToHistory({ showFeedback = false } = {}) {
-    if (!hasQuoteContent(state)) {
-      if (showFeedback) showToast('Add customer details or at least 1 item before saving');
-      return false;
+  async function autoSaveCustomerFromQuotation(customerDetails, customerPhone) {
+    const parsed = Calc.parseCustomerBlock(customerDetails);
+    const cleanName = String(parsed.name || '').trim();
+    if (!cleanName || cleanName.toLowerCase() === 'walk-in customer') return;
+    const cleanAddr = String(parsed.address || '').trim();
+    const cleanPhone = String(customerPhone || '').trim();
+
+    const existing = customersList.find(
+      (c) => String((c && c.name) || '').trim().toLowerCase() === cleanName.toLowerCase()
+    );
+    if (
+      existing &&
+      (!cleanAddr || String(existing.address || '').trim() === cleanAddr) &&
+      (!cleanPhone || String(existing.phone || '').trim() === cleanPhone)
+    ) {
+      return;
     }
+
+    const mergedRecord = {
+      id: existing && existing.id ? existing.id : undefined,
+      name: cleanName,
+      address: cleanAddr || (existing ? existing.address : ''),
+      phone: cleanPhone || (existing ? existing.phone : ''),
+    };
+    customersList = Calc.upsertCustomer(customersList, mergedRecord);
+    saveJsonList(CUSTOMERS_KEY, customersList);
+    const saved = customersList.find(
+      (c) =>
+        (mergedRecord.id && c.id === mergedRecord.id) ||
+        String((c && c.name) || '').trim().toLowerCase() === cleanName.toLowerCase()
+    );
+    refreshCountsFromCurrentState();
+    if (saved) {
+      await syncCustomerToServer(saved);
+    }
+  }
+
+  async function performSingleSave({ showFeedback = false, keepalive = false } = {}) {
+    const isNewDraft = !state.quoteNo || String(state.quoteNo).toLowerCase() === 'draft';
     const snapshot = {
-      quoteNo: state.quoteNo,
+      quoteNo: isNewDraft ? 'Draft' : String(state.quoteNo),
       quoteDate: state.quoteDate,
       customerDetails: state.customerDetails,
       customerPhone: state.customerPhone,
@@ -822,23 +919,169 @@
       items: state.items,
       deviceLabel: getDeviceLabel(),
     };
-    historyList = Calc.upsertQuotationHistory(historyList, snapshot);
-    saveJsonList(HISTORY_KEY, historyList);
-    refreshCountsFromCurrentState();
-    if (state.pendingServerAllocation) {
-      snapshot.needsServerQuoteNo = true;
-    }
-    syncQuotationToServer(snapshot).then((ok) => {
-      if (ok && state.pendingServerAllocation) {
-        delete state.pendingServerAllocation;
+
+    autoSaveState = 'saving';
+    updateAutoSaveBadge();
+
+    try {
+      const endpoint = isNewDraft ? '/api/quotations/create' : '/api/quotations';
+      const data = await apiJson(endpoint, {
+        method: 'POST',
+        keepalive,
+        body: JSON.stringify(snapshot),
+      });
+      syncOnline = true;
+      if (data.quotation && data.quotation.quoteNo) {
+        state.quoteNo = String(data.quotation.quoteNo);
+        el('quoteNoDisplay').textContent = state.quoteNo;
+        renderPrintPages();
         saveDraft();
       }
-    });
-    if (showFeedback) showToast(`Saved Quotation #${state.quoteNo} to History`);
+      if (Array.isArray(data.quotations)) {
+        historyList = data.quotations;
+        saveJsonList(HISTORY_KEY, historyList);
+      }
+      if (data.lastQuoteNo) {
+        lastKnownQuoteNo = Math.max(lastKnownQuoteNo, Number(data.lastQuoteNo));
+        setSavedCounter(lastKnownQuoteNo);
+      }
+      autoSaveState = 'saved';
+      refreshCountsFromCurrentState();
+      refreshVisibleQuotationLists();
+      autoSaveCustomerFromQuotation(snapshot.customerDetails, snapshot.customerPhone).catch(() => {});
+      if (showFeedback) showToast(`Saved Quotation #${state.quoteNo}`);
+      return true;
+    } catch {
+      syncOnline = false;
+      if (isNewDraft) {
+        snapshot.needsServerQuoteNo = true;
+      } else {
+        historyList = Calc.upsertQuotationHistory(historyList, snapshot);
+        saveJsonList(HISTORY_KEY, historyList);
+      }
+      const pending = loadJsonList(PENDING_QUOTES_KEY).filter((p) => String(p.quoteNo) !== String(snapshot.quoteNo));
+      pending.push(snapshot);
+      saveJsonList(PENDING_QUOTES_KEY, pending);
+      autoSaveState = 'offline';
+      refreshCountsFromCurrentState();
+      refreshVisibleQuotationLists();
+      autoSaveCustomerFromQuotation(snapshot.customerDetails, snapshot.customerPhone).catch(() => {});
+      if (showFeedback) {
+        showToast(isNewDraft ? 'Offline — queued (Quotation No. will assign on sync)' : `Saved Quotation #${state.quoteNo} offline`);
+      }
+      return true;
+    }
+  }
+
+  function updateAutoSaveBadge() {
+    const badge = el('autoSaveBadge');
+    if (!badge) return;
+    const isDraft = !state.quoteNo || String(state.quoteNo).toLowerCase() === 'draft';
+    const hasItem = Calc.hasWrittenItem(state.items);
+
+    if (!hasItem) {
+      badge.textContent = isDraft ? 'Auto-save: Add 1+ item' : `Saved #${state.quoteNo} (needs 1+ item to update)`;
+      badge.className = 'autosave-badge autosave-idle';
+      return;
+    }
+    if (autoSaveState === 'saving' || autoSaveState === 'pending') {
+      badge.textContent = '⏳ Auto-saving...';
+      badge.className = 'autosave-badge autosave-saving';
+      return;
+    }
+    if (!isDraft && (autoSaveState === 'saved' || autoSaveState === 'idle')) {
+      badge.textContent = syncOnline ? `✓ Auto-saved #${state.quoteNo}` : `💾 Auto-saved #${state.quoteNo} (offline)`;
+      badge.className = syncOnline ? 'autosave-badge autosave-saved' : 'autosave-badge autosave-offline';
+      return;
+    }
+    if (autoSaveState === 'offline') {
+      badge.textContent = '💾 Auto-saved offline (queued)';
+      badge.className = 'autosave-badge autosave-offline';
+      return;
+    }
+    badge.textContent = '⏳ Auto-saving...';
+    badge.className = 'autosave-badge autosave-saving';
+  }
+
+  function scheduleAutoSave() {
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+    }
+    if (!Calc.hasWrittenItem(state.items)) {
+      autoSaveState = 'idle';
+      updateAutoSaveBadge();
+      return;
+    }
+    autoSaveState = 'pending';
+    updateAutoSaveBadge();
+    autoSaveTimer = setTimeout(() => {
+      autoSaveTimer = null;
+      saveCurrentToHistory({ showFeedback: false, isAuto: true });
+    }, 600);
+  }
+
+  function markDraftEdited() {
+    saveDraft();
+    scheduleAutoSave();
+  }
+
+  async function flushPendingAutoSave({ keepalive = false } = {}) {
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+      if (Calc.hasWrittenItem(state.items)) {
+        return saveCurrentToHistory({ showFeedback: false, isAuto: true, keepalive });
+      }
+    }
+    if (activeSavePromise) {
+      return activeSavePromise;
+    }
     return true;
   }
 
+  async function saveCurrentToHistory({ showFeedback = false, isAuto = false, keepalive = false } = {}) {
+    const canSave = isAuto ? Calc.hasWrittenItem(state.items) : hasQuoteContent(state);
+    if (!canSave) {
+      if (showFeedback) showToast('Add customer details or at least 1 item before saving');
+      return false;
+    }
+
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+    }
+
+    if (activeSavePromise) {
+      saveDirtyAfterInFlight = true;
+      return activeSavePromise;
+    }
+
+    activeSavePromise = (async () => {
+      let ok = true;
+      let feedbackPending = showFeedback;
+      do {
+        saveDirtyAfterInFlight = false;
+        const stillCanSave = isAuto ? Calc.hasWrittenItem(state.items) : hasQuoteContent(state);
+        if (!stillCanSave) break;
+        ok = await performSingleSave({ showFeedback: feedbackPending, keepalive });
+        feedbackPending = false;
+      } while (saveDirtyAfterInFlight && Calc.hasWrittenItem(state.items));
+      return ok;
+    })();
+
+    try {
+      return await activeSavePromise;
+    } finally {
+      activeSavePromise = null;
+    }
+  }
+
   function applyStateToForm(targetState, { focusIndex = null } = {}) {
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+    }
     state.quoteNo = String(targetState.quoteNo || getSavedCounter());
     state.quoteDate = targetState.quoteDate || todayDateString();
     state.customerDetails = targetState.customerDetails || '';
@@ -852,6 +1095,7 @@
         }))
       : [createEmptyItem(), createEmptyItem(), createEmptyItem()];
     state.items = items;
+    autoSaveState = state.quoteNo && String(state.quoteNo).toLowerCase() !== 'draft' ? 'saved' : 'idle';
 
     el('quoteNoDisplay').textContent = state.quoteNo;
     el('quoteDate').value = state.quoteDate;
@@ -860,6 +1104,7 @@
     el('quoteNote').value = state.note;
     syncPrintMirrors();
     renderItems({ focusIndex });
+    updateAutoSaveBadge();
   }
 
   function bindHeaderFields() {
@@ -870,43 +1115,85 @@
     el('quoteNote').value = state.note || '';
     syncPrintMirrors();
 
-    function renderCustomerSuggestions() {
+    let activeSuggestMatches = [];
+    let activeSuggestIndex = -1;
+
+    function hideCustomerSuggestions() {
       const box = el('customerSuggestBox');
       if (!box) return;
-      const query = String(el('customerDetails').value || '').split(/\r?\n/)[0].trim();
-      if (!query || customersList.length === 0) {
-        box.classList.add('hidden');
-        box.innerHTML = '';
-        return;
-      }
-      const matches = Calc.filterCustomers(customersList, query).slice(0, 5);
-      const exactBlock = matches.length === 1 && Calc.formatCustomerBlock(matches[0]) === String(el('customerDetails').value || '').trim();
-      if (matches.length === 0 || exactBlock) {
-        box.classList.add('hidden');
-        box.innerHTML = '';
-        return;
-      }
+      box.classList.add('hidden');
       box.innerHTML = '';
-      matches.forEach((cust) => {
+      activeSuggestMatches = [];
+      activeSuggestIndex = -1;
+    }
+
+    function applySuggestedCustomer(cust) {
+      if (!cust) return;
+      state.customerDetails = Calc.formatCustomerBlock(cust);
+      if (cust.phone) state.customerPhone = cust.phone;
+      el('customerDetails').value = state.customerDetails;
+      el('customerPhone').value = state.customerPhone;
+      syncPrintMirrors();
+      markDraftEdited();
+      hideCustomerSuggestions();
+      showToast(`Filled customer: ${cust.name}`);
+    }
+
+    function updateSuggestHighlight() {
+      const box = el('customerSuggestBox');
+      if (!box) return;
+      const buttons = box.querySelectorAll('.suggest-item');
+      buttons.forEach((btn, idx) => {
+        btn.classList.toggle('active', idx === activeSuggestIndex);
+      });
+    }
+
+    function renderCustomerSuggestions() {
+      const box = el('customerSuggestBox');
+      const inputEl = el('customerDetails');
+      if (!box || !inputEl) return;
+      const rawVal = String(inputEl.value || '');
+      const firstNewline = rawVal.indexOf('\n');
+      const caret = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : rawVal.length;
+      if (firstNewline >= 0 && caret > firstNewline) {
+        hideCustomerSuggestions();
+        return;
+      }
+      const query = rawVal.split(/\r?\n/)[0].trim();
+      if (!query || customersList.length === 0) {
+        hideCustomerSuggestions();
+        return;
+      }
+      const matches = Calc.matchCustomerSuggestions(customersList, query, 6);
+      const exactBlock = matches.length === 1 && Calc.formatCustomerBlock(matches[0]) === rawVal.trim();
+      if (matches.length === 0 || exactBlock) {
+        hideCustomerSuggestions();
+        return;
+      }
+      activeSuggestMatches = matches;
+      activeSuggestIndex = 0;
+      box.innerHTML = '';
+      matches.forEach((cust, idx) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'suggest-item';
+        btn.className = idx === 0 ? 'suggest-item active' : 'suggest-item';
         const title = document.createElement('strong');
         title.textContent = cust.name;
         const sub = document.createElement('span');
         sub.textContent = [cust.address.replace(/\r?\n/g, ', '), cust.phone].filter(Boolean).join(' · ');
         btn.appendChild(title);
         if (sub.textContent) btn.appendChild(sub);
+        btn.addEventListener('mouseenter', () => {
+          activeSuggestIndex = idx;
+          updateSuggestHighlight();
+        });
         btn.addEventListener('mousedown', (e) => {
           e.preventDefault();
-          state.customerDetails = Calc.formatCustomerBlock(cust);
-          if (cust.phone) state.customerPhone = cust.phone;
-          el('customerDetails').value = state.customerDetails;
-          el('customerPhone').value = state.customerPhone;
-          syncPrintMirrors();
-          saveDraft();
-          box.classList.add('hidden');
-          showToast(`Selected ${cust.name}`);
+          applySuggestedCustomer(cust);
+        });
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          applySuggestedCustomer(cust);
         });
         box.appendChild(btn);
       });
@@ -916,26 +1203,49 @@
     el('quoteDate').addEventListener('input', (e) => {
       state.quoteDate = e.target.value;
       syncPrintMirrors();
-      saveDraft();
+      markDraftEdited();
     });
     el('customerDetails').addEventListener('input', (e) => {
       state.customerDetails = e.target.value;
       syncPrintMirrors();
-      saveDraft();
+      markDraftEdited();
       renderCustomerSuggestions();
+    });
+    el('customerDetails').addEventListener('keydown', (e) => {
+      const box = el('customerSuggestBox');
+      const isOpen = box && !box.classList.contains('hidden') && activeSuggestMatches.length > 0;
+      if (!isOpen) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        activeSuggestIndex = (activeSuggestIndex + 1) % activeSuggestMatches.length;
+        updateSuggestHighlight();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        activeSuggestIndex = (activeSuggestIndex - 1 + activeSuggestMatches.length) % activeSuggestMatches.length;
+        updateSuggestHighlight();
+      } else if (e.key === 'Enter' && !e.shiftKey) {
+        const chosen = activeSuggestMatches[activeSuggestIndex >= 0 ? activeSuggestIndex : 0];
+        if (chosen) {
+          e.preventDefault();
+          applySuggestedCustomer(chosen);
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        hideCustomerSuggestions();
+      }
     });
     el('customerDetails').addEventListener('focus', renderCustomerSuggestions);
     el('customerDetails').addEventListener('blur', () => {
-      setTimeout(() => el('customerSuggestBox')?.classList.add('hidden'), 150);
+      setTimeout(hideCustomerSuggestions, 180);
     });
     el('customerPhone').addEventListener('input', (e) => {
       state.customerPhone = e.target.value;
-      saveDraft();
+      markDraftEdited();
     });
     el('quoteNote').addEventListener('input', (e) => {
       state.note = e.target.value;
       syncPrintMirrors();
-      saveDraft();
+      markDraftEdited();
     });
 
     el('btnAddItem').addEventListener('click', addItemRow);
@@ -1076,10 +1386,115 @@
       el('previewModal').classList.remove('hidden');
     }
 
-    function renderHistoryList() {
-      const container = el('historyList');
+    async function showDashboard() {
+      if (currentView === 'editor' && Calc.hasWrittenItem(state.items)) {
+        await flushPendingAutoSave();
+      }
+      currentView = 'dashboard';
+      el('dashboardView')?.classList.remove('hidden');
+      el('editorView')?.classList.add('hidden');
+      el('editorTopActions')?.classList.add('hidden');
+      el('btnDashboard')?.classList.add('hidden');
+      refreshCountsFromCurrentState();
+      refreshVisibleQuotationLists();
+    }
+
+    function showEditor({ focusIndex = null } = {}) {
+      currentView = 'editor';
+      el('dashboardView')?.classList.add('hidden');
+      el('editorView')?.classList.remove('hidden');
+      el('editorTopActions')?.classList.remove('hidden');
+      el('btnDashboard')?.classList.remove('hidden');
+      updateAutoSaveBadge();
+      if (focusIndex !== null) {
+        setTimeout(() => {
+          const inp = el('itemsBody')?.querySelectorAll('tr')[focusIndex]?.querySelector('.col-name input');
+          inp?.focus();
+        }, 30);
+      }
+    }
+
+    function askConfirm({ title = 'Confirm', message = '', confirmText = 'Confirm', danger = false } = {}) {
+      const modal = el('confirmModal');
+      if (!modal) return Promise.resolve(true);
+      el('confirmModalTitle').textContent = title;
+      el('confirmModalMsg').textContent = message;
+      const okBtn = el('btnConfirmOk');
+      okBtn.textContent = confirmText;
+      okBtn.className = danger ? 'btn btn-danger-solid btn-sm' : 'btn btn-add btn-sm';
+      modal.classList.remove('hidden');
+
+      return new Promise((resolve) => {
+        function cleanup(result) {
+          modal.classList.add('hidden');
+          okBtn.removeEventListener('click', onOk);
+          el('btnConfirmCancel').removeEventListener('click', onCancel);
+          el('btnCloseConfirm').removeEventListener('click', onCancel);
+          modal.removeEventListener('click', onBackdrop);
+          document.removeEventListener('keydown', onKey);
+          resolve(result);
+        }
+        function onOk() {
+          cleanup(true);
+        }
+        function onCancel() {
+          cleanup(false);
+        }
+        function onBackdrop(e) {
+          if (e.target === modal) cleanup(false);
+        }
+        function onKey(e) {
+          if (e.key === 'Escape') cleanup(false);
+        }
+        okBtn.addEventListener('click', onOk);
+        el('btnConfirmCancel').addEventListener('click', onCancel);
+        el('btnCloseConfirm').addEventListener('click', onCancel);
+        modal.addEventListener('click', onBackdrop);
+        document.addEventListener('keydown', onKey);
+        setTimeout(() => okBtn.focus(), 20);
+      });
+    }
+
+    function clearOpenEditorIfDeleted(deletedNo) {
+      const deletedStr = String(deletedNo || '').trim();
+      const currentStr = String(state.quoteNo || '').trim();
+      if (currentStr && currentStr === deletedStr) {
+        editingHistoryMode = false;
+        stashedDraft = null;
+        applyStateToForm(createBlankDraftState());
+        try {
+          localStorage.removeItem(STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    window._clearOpenEditorIfDeleted = clearOpenEditorIfDeleted;
+
+    async function startBlankDraftInEditor() {
+      if (currentView === 'editor') {
+        if (Calc.hasWrittenItem(state.items)) {
+          await flushPendingAutoSave();
+        } else if (!editingHistoryMode && state.quoteNo === 'Draft' && hasQuoteContent(state)) {
+          const confirmed = await askConfirm({
+            title: 'Discard Draft?',
+            message: 'Clear current unsaved draft and start a fresh quotation?',
+            confirmText: 'Clear & Start New',
+            danger: true,
+          });
+          if (!confirmed) return;
+        }
+      }
+      editingHistoryMode = false;
+      stashedDraft = null;
+      applyStateToForm(createBlankDraftState(), { focusIndex: 0 });
+      saveDraft();
+      showEditor({ focusIndex: 0 });
+      showToast('Started new draft (auto-saves once 1+ item is written)');
+    }
+
+    function renderQuotationCardsInto(container, query) {
       if (!container) return;
-      const query = el('historySearchInput')?.value || '';
       const filtered = Calc.filterQuotationHistory(historyList, query);
       container.innerHTML = '';
 
@@ -1087,7 +1502,7 @@
         const empty = document.createElement('div');
         empty.className = 'modal-empty';
         empty.textContent = historyList.length === 0
-          ? 'No saved quotations yet. Click "Save" or "Print" to store your quotations here.'
+          ? 'No saved quotations yet. Click "➕ New Quotation" to create your first quotation.'
           : 'No saved quotations match your search.';
         container.appendChild(empty);
         return;
@@ -1107,7 +1522,7 @@
         const meta = document.createElement('div');
         meta.className = 'saved-card-meta';
         const devicePart = entry.deviceLabel ? ` · 📱 ${entry.deviceLabel}` : '';
-        meta.textContent = `${entry.quoteDate || ''} · ${entry.totalItems || 0} items · Qty ${entry.totalQty || 0}${devicePart}`;
+        meta.textContent = `${Calc.formatDateDDMMYYYY(entry.quoteDate || '')} · ${entry.totalItems || 0} items · Qty ${entry.totalQty || 0}${devicePart}`;
         left.appendChild(title);
         left.appendChild(meta);
 
@@ -1127,7 +1542,7 @@
         btnView.className = 'btn-chip';
         btnView.textContent = '👁 View';
         btnView.addEventListener('click', () => {
-          el('historyModal').classList.add('hidden');
+          el('historyModal')?.classList.add('hidden');
           openPreviewModal(entry);
         });
 
@@ -1139,9 +1554,10 @@
           if (!editingHistoryMode) {
             stashedDraft = JSON.parse(JSON.stringify(state));
           }
-          editingHistoryMode = String(entry.quoteNo) !== String(getSavedCounter());
+          editingHistoryMode = true;
           applyStateToForm(entry);
-          el('historyModal').classList.add('hidden');
+          el('historyModal')?.classList.add('hidden');
+          showEditor();
           showToast(`Loaded Quotation #${entry.quoteNo}`);
         });
 
@@ -1149,14 +1565,12 @@
         btnCopyNew.type = 'button';
         btnCopyNew.className = 'btn-chip btn-chip-accent';
         btnCopyNew.textContent = '📄 Copy as New';
-        btnCopyNew.addEventListener('click', async () => {
-          saveCurrentToHistory();
+        btnCopyNew.addEventListener('click', () => {
           editingHistoryMode = false;
           stashedDraft = null;
-          const alloc = await allocateNextQuoteNoFromServer();
           applyStateToForm(
             {
-              quoteNo: alloc.quoteNo,
+              quoteNo: 'Draft',
               quoteDate: todayDateString(),
               customerDetails: entry.customerDetails || '',
               customerPhone: entry.customerPhone || '',
@@ -1165,10 +1579,10 @@
             },
             { focusIndex: 0 }
           );
-          if (alloc.offline) state.pendingServerAllocation = true;
           saveDraft();
-          el('historyModal').classList.add('hidden');
-          showToast(`Copied into new Quotation #${alloc.quoteNo}`);
+          el('historyModal')?.classList.add('hidden');
+          showEditor({ focusIndex: 0 });
+          showToast('Copied into new Draft (numbered on Save / Print / WhatsApp)');
         });
 
         const btnWa = document.createElement('button');
@@ -1183,14 +1597,68 @@
         btnDel.type = 'button';
         btnDel.className = 'btn-chip btn-chip-danger';
         btnDel.textContent = '🗑 Delete';
-        btnDel.addEventListener('click', () => {
-          if (!window.confirm(`Delete saved Quotation #${entry.quoteNo}?`)) return;
-          historyList = historyList.filter((h) => String(h.quoteNo) !== String(entry.quoteNo));
+        btnDel.addEventListener('click', async () => {
+          const deletedNo = String(entry.quoteNo);
+          const confirmed = await askConfirm({
+            title: `Delete Quotation #${deletedNo}?`,
+            message: `Delete saved Quotation #${deletedNo}?`,
+            confirmText: '🗑 Delete',
+            danger: true,
+          });
+          if (!confirmed) return;
+
+          if (activeSavePromise) {
+            try {
+              await activeSavePromise;
+            } catch {
+              // ignore
+            }
+          }
+
+          const pendingQ = loadJsonList(PENDING_QUOTES_KEY).filter((p) => String(p.quoteNo) !== deletedNo);
+          saveJsonList(PENDING_QUOTES_KEY, pendingQ);
+
+          historyList = historyList.filter((h) => String(h.quoteNo) !== deletedNo);
           saveJsonList(HISTORY_KEY, historyList);
-          renderHistoryList();
+          const maxRemaining = historyList.reduce((mx, h) => {
+            const n = Number.parseInt(String((h && h.quoteNo) || 0), 10);
+            return Number.isFinite(n) && n > mx ? n : mx;
+          }, 0);
+          lastKnownQuoteNo = maxRemaining;
+          setSavedCounter(maxRemaining);
+          clearOpenEditorIfDeleted(deletedNo);
+          refreshVisibleQuotationLists();
           refreshCountsFromCurrentState();
-          apiJson(`/api/quotations/${encodeURIComponent(entry.quoteNo)}`, { method: 'DELETE' }).catch(() => {});
-          showToast(`Deleted Quotation #${entry.quoteNo}`);
+
+          const delJob = (async () => {
+            try {
+              const res = await apiJson(`/api/quotations/${encodeURIComponent(deletedNo)}`, { method: 'DELETE' });
+              syncOnline = true;
+              if (Array.isArray(res.quotations)) {
+                historyList = res.quotations;
+                saveJsonList(HISTORY_KEY, historyList);
+              }
+              if (res.lastQuoteNo !== undefined) {
+                lastKnownQuoteNo = Number(res.lastQuoteNo || 0);
+                setSavedCounter(lastKnownQuoteNo);
+              }
+              refreshVisibleQuotationLists();
+              refreshCountsFromCurrentState();
+            } catch {
+              syncOnline = false;
+              const pendDel = loadJsonList(PENDING_DELETES_KEY);
+              pendDel.push(deletedNo);
+              saveJsonList(PENDING_DELETES_KEY, pendDel);
+              refreshCountsFromCurrentState();
+            }
+          })();
+          activeDeletePromise = delJob;
+          try {
+            await delJob;
+          } finally {
+            activeDeletePromise = null;
+          }
+          showToast(`Deleted #${deletedNo} — Next Quotation: #${lastKnownQuoteNo + 1}`);
         });
 
         actions.appendChild(btnView);
@@ -1202,6 +1670,12 @@
         container.appendChild(card);
       });
     }
+
+    function renderHistoryList() {
+      renderQuotationCardsInto(el('historyList'), el('historySearchInput')?.value || '');
+      renderQuotationCardsInto(el('dashRecentList'), el('dashHistorySearch')?.value || '');
+    }
+    window._refreshQuotationLists = renderHistoryList;
 
     function resetCustomerForm() {
       el('custFormId').value = '';
@@ -1260,7 +1734,7 @@
           el('customerDetails').value = state.customerDetails;
           el('customerPhone').value = state.customerPhone;
           syncPrintMirrors();
-          saveDraft();
+          markDraftEdited();
           el('customersModal').classList.add('hidden');
           showToast(`Filled customer: ${cust.name}`);
         });
@@ -1283,8 +1757,14 @@
         btnDel.type = 'button';
         btnDel.className = 'btn-chip btn-chip-danger';
         btnDel.textContent = '🗑 Delete';
-        btnDel.addEventListener('click', () => {
-          if (!window.confirm(`Remove customer "${cust.name}"?`)) return;
+        btnDel.addEventListener('click', async () => {
+          const confirmed = await askConfirm({
+            title: 'Remove Customer?',
+            message: `Remove customer "${cust.name}" from directory?`,
+            confirmText: 'Remove',
+            danger: true,
+          });
+          if (!confirmed) return;
           customersList = customersList.filter((c) => c.id !== cust.id);
           saveJsonList(CUSTOMERS_KEY, customersList);
           renderCustomersList();
@@ -1301,7 +1781,10 @@
       });
     }
 
-    el('btnHistory').addEventListener('click', () => {
+    el('btnHistory').addEventListener('click', async () => {
+      if (currentView === 'editor' && Calc.hasWrittenItem(state.items)) {
+        await flushPendingAutoSave();
+      }
       renderHistoryList();
       el('historyModal').classList.remove('hidden');
       setTimeout(() => el('historySearchInput')?.focus(), 20);
@@ -1376,8 +1859,8 @@
       showToast(`Saved "${parsed.name}" to Customer Directory`);
     });
 
-    el('btnSaveQuote').addEventListener('click', () => {
-      saveCurrentToHistory({ showFeedback: true });
+    el('btnSaveQuote').addEventListener('click', async () => {
+      await saveCurrentToHistory({ showFeedback: true });
     });
 
     el('btnReturnLatest').addEventListener('click', () => {
@@ -1385,10 +1868,44 @@
       const restore = stashedDraft || loadDraft();
       stashedDraft = null;
       applyStateToForm(restore);
-      showToast(`Returned to Quotation #${state.quoteNo}`);
+      showToast(state.quoteNo === 'Draft' ? 'Returned to Draft' : `Returned to Quotation #${state.quoteNo}`);
     });
 
-    el('btnPreview').addEventListener('click', () => openPreviewModal(state));
+    el('btnDashboard')?.addEventListener('click', showDashboard);
+    el('btnBackDashboard')?.addEventListener('click', showDashboard);
+    el('btnDashNewQuote')?.addEventListener('click', startBlankDraftInEditor);
+    el('btnDashCustomers')?.addEventListener('click', () => el('btnCustomers').click());
+    el('dashHistorySearch')?.addEventListener('input', renderHistoryList);
+    el('btnResumeDraft')?.addEventListener('click', () => {
+      editingHistoryMode = false;
+      showEditor();
+    });
+    el('btnDiscardDraft')?.addEventListener('click', async () => {
+      const confirmed = await askConfirm({
+        title: 'Discard Draft?',
+        message: 'Discard your current unsaved draft?',
+        confirmText: 'Discard',
+        danger: true,
+      });
+      if (!confirmed) return;
+      editingHistoryMode = false;
+      stashedDraft = null;
+      applyStateToForm(createBlankDraftState());
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+      refreshCountsFromCurrentState();
+      showToast('Draft discarded');
+    });
+
+    el('btnPreview').addEventListener('click', async () => {
+      if (currentView === 'editor' && Calc.hasWrittenItem(state.items)) {
+        await flushPendingAutoSave();
+      }
+      openPreviewModal(state);
+    });
     el('btnClosePreview').addEventListener('click', () => el('previewModal').classList.add('hidden'));
     el('previewModal').addEventListener('click', (e) => {
       if (e.target === el('previewModal')) el('previewModal').classList.add('hidden');
@@ -1402,22 +1919,25 @@
       }
     }
 
-    el('btnPreviewPrint').addEventListener('click', () => {
+    el('btnPreviewPrint').addEventListener('click', async () => {
       if (activePreviewQuote && activePreviewQuote !== state) {
         if (!editingHistoryMode) {
           stashedDraft = JSON.parse(JSON.stringify(state));
         }
-        editingHistoryMode = String(activePreviewQuote.quoteNo) !== String(getSavedCounter());
+        editingHistoryMode = true;
         applyStateToForm(activePreviewQuote);
+        showEditor();
       } else {
-        saveCurrentToHistory();
+        const ok = await saveCurrentToHistory();
+        if (!ok) return;
       }
       el('previewModal').classList.add('hidden');
       triggerPrint();
     });
 
-    el('btnPrint').addEventListener('click', () => {
-      saveCurrentToHistory();
+    el('btnPrint').addEventListener('click', async () => {
+      const ok = await saveCurrentToHistory();
+      if (!ok) return;
       triggerPrint();
     });
 
@@ -1492,8 +2012,9 @@
       }
     }
 
-    el('btnWhatsApp').addEventListener('click', () => {
-      saveCurrentToHistory();
+    el('btnWhatsApp').addEventListener('click', async () => {
+      const ok = await saveCurrentToHistory();
+      if (!ok) return;
       shareQuotationPdfViaWhatsApp(state);
     });
 
@@ -1566,7 +2087,7 @@
       if (url && window.AndroidApp && typeof window.AndroidApp.setServerUrl === 'function') {
         window.AndroidApp.setServerUrl(url);
         showToast('Connecting to server...');
-        await syncWithServer({ allocateIfNeeded: Boolean(state.pendingServerAllocation || needsServerAllocation) });
+        await syncWithServer();
         connectLiveEvents();
         await loadLanUrls();
       }
@@ -1584,14 +2105,18 @@
       }
     });
     el('btnSyncNow').addEventListener('click', async () => {
-      await syncWithServer({ allocateIfNeeded: false });
+      await syncWithServer();
       await loadLanUrls();
       showToast(syncOnline ? 'Synced with server' : 'Could not reach server');
     });
     el('btnResetAll')?.addEventListener('click', async () => {
-      if (!window.confirm('Delete ALL saved quotations & customers and reset Quotation No. to 1?')) {
-        return;
-      }
+      const confirmed = await askConfirm({
+        title: 'Reset Entire App?',
+        message: 'Delete ALL saved quotations & customers and reset Quotation No. to #1?',
+        confirmText: 'Reset Everything',
+        danger: true,
+      });
+      if (!confirmed) return;
       try {
         const res = await apiJson('/api/reset', { method: 'POST', body: '{}' });
         await applyServerReset(res.resetEpoch || String(Date.now()));
@@ -1602,32 +2127,14 @@
       }
     });
 
-    el('btnNewQuote').addEventListener('click', async () => {
-      const hasContent = hasQuoteContent(state);
-      if (hasContent && !window.confirm('Save current quotation to History and start a new one?')) {
-        return;
-      }
-      if (hasContent) {
-        saveCurrentToHistory();
-      }
-      editingHistoryMode = false;
-      stashedDraft = null;
-      const alloc = await allocateNextQuoteNoFromServer();
-      applyStateToForm(
-        {
-          quoteNo: alloc.quoteNo,
-          quoteDate: todayDateString(),
-          customerDetails: '',
-          customerPhone: '',
-          note: '',
-          items: [createEmptyItem(), createEmptyItem(), createEmptyItem()],
-        },
-        { focusIndex: 0 }
-      );
-      if (alloc.offline) state.pendingServerAllocation = true;
-      saveDraft();
-      showToast(`Started Quotation #${alloc.quoteNo}`);
-    });
+    el('btnNewQuote').addEventListener('click', startBlankDraftInEditor);
+    showDashboard();
+  }
+
+  function refreshVisibleQuotationLists() {
+    if (typeof window._refreshQuotationLists === 'function') {
+      window._refreshQuotationLists();
+    }
   }
 
   function getLocalResetEpoch() {
@@ -1653,36 +2160,30 @@
       localStorage.removeItem(HISTORY_KEY);
       localStorage.removeItem(CUSTOMERS_KEY);
       localStorage.removeItem(PENDING_QUOTES_KEY);
+      localStorage.removeItem(PENDING_DELETES_KEY);
       localStorage.removeItem(PENDING_CUSTOMERS_KEY);
-      localStorage.setItem(COUNTER_KEY, '1');
+      localStorage.setItem(COUNTER_KEY, '0');
     } catch {
       // ignore
     }
     historyList = [];
     customersList = [];
+    lastKnownQuoteNo = 0;
     editingHistoryMode = false;
     stashedDraft = null;
-    needsServerAllocation = false;
-    const alloc = await allocateNextQuoteNoFromServer();
-    applyStateToForm(
-      {
-        quoteNo: alloc.quoteNo,
-        quoteDate: todayDateString(),
-        customerDetails: '',
-        customerPhone: '',
-        note: '',
-        items: [createEmptyItem(), createEmptyItem(), createEmptyItem()],
-      },
-      { focusIndex: 0 }
-    );
-    saveDraft();
+    applyStateToForm(createBlankDraftState());
     el('historyModal')?.classList.add('hidden');
     el('customersModal')?.classList.add('hidden');
+    el('dashboardView')?.classList.remove('hidden');
+    el('editorView')?.classList.add('hidden');
+    el('editorTopActions')?.classList.add('hidden');
+    el('btnDashboard')?.classList.add('hidden');
     refreshCountsFromCurrentState();
-    showToast(`App reset — starting at Quotation #${alloc.quoteNo}`);
+    refreshVisibleQuotationLists();
+    showToast('App reset — ready at Quotation #1');
   }
 
-  async function syncWithServer({ allocateIfNeeded = false } = {}) {
+  async function syncWithServer() {
     try {
       const preSnap = await apiJson('/api/sync');
       syncOnline = true;
@@ -1694,16 +2195,23 @@
       }
 
       await flushPendingSyncQueue();
-      const bootstrapPayload = {
-        resetEpoch: getLocalResetEpoch(),
-        minCounter: needsServerAllocation ? 0 : Number.parseInt(String(state.quoteNo || 0), 10) || 0,
-        quotations: historyList,
-        customers: customersList,
-      };
-      const snap = await apiJson('/api/bootstrap', {
-        method: 'POST',
-        body: JSON.stringify(bootstrapPayload),
-      });
+      const shouldInitialBootstrap =
+        !preSnap.resetEpoch &&
+        preSnap.lastQuoteNo === 0 &&
+        Array.isArray(preSnap.quotations) &&
+        preSnap.quotations.length === 0 &&
+        (historyList.length > 0 || customersList.length > 0);
+      const snap = shouldInitialBootstrap
+        ? await apiJson('/api/bootstrap', {
+            method: 'POST',
+            body: JSON.stringify({
+              resetEpoch: getLocalResetEpoch(),
+              minCounter: 0,
+              quotations: historyList,
+              customers: customersList,
+            }),
+          })
+        : await apiJson('/api/sync');
       syncOnline = true;
       serverMode = snap.mode || serverMode;
       if (snap.resetEpoch) {
@@ -1718,27 +2226,19 @@
         customersList = snap.customers;
         saveJsonList(CUSTOMERS_KEY, customersList);
       }
-      if (snap.lastQuoteNo) {
-        setSavedCounter(Math.max(getSavedCounter(), Number(snap.lastQuoteNo)));
+      if (snap.lastQuoteNo !== undefined) {
+        lastKnownQuoteNo = Number(snap.lastQuoteNo || 0);
+        setSavedCounter(lastKnownQuoteNo);
       }
 
-      if (allocateIfNeeded && needsServerAllocation) {
-        needsServerAllocation = false;
-        const alloc = await allocateNextQuoteNoFromServer();
-        state.quoteNo = alloc.quoteNo;
-        el('quoteNoDisplay').textContent = state.quoteNo;
-        saveDraft();
-      }
-
-      if (!el('historyModal')?.classList.contains('hidden')) {
-        const listFn = el('historySearchInput');
-        if (listFn) listFn.dispatchEvent(new Event('input'));
-      }
+      refreshVisibleQuotationLists();
       if (!el('customersModal')?.classList.contains('hidden')) {
-        const listFn = el('customerSearchInput');
-        if (listFn) listFn.dispatchEvent(new Event('input'));
+        el('customerSearchInput')?.dispatchEvent(new Event('input'));
       }
       refreshCountsFromCurrentState();
+      if (!editingHistoryMode && state.quoteNo === 'Draft' && Calc.hasWrittenItem(state.items) && !activeSavePromise) {
+        saveCurrentToHistory({ showFeedback: false, isAuto: true });
+      }
     } catch {
       syncOnline = false;
       refreshCountsFromCurrentState();
@@ -1769,9 +2269,26 @@
         if (Array.isArray(data.quotations)) {
           historyList = data.quotations;
           saveJsonList(HISTORY_KEY, historyList);
-          if (!el('historyModal')?.classList.contains('hidden')) {
-            el('historySearchInput')?.dispatchEvent(new Event('input'));
+          if (data.lastQuoteNo !== undefined) {
+            lastKnownQuoteNo = Number(data.lastQuoteNo || 0);
+            setSavedCounter(lastKnownQuoteNo);
           }
+          if (data.deletedQuoteNo && typeof window._clearOpenEditorIfDeleted === 'function') {
+            window._clearOpenEditorIfDeleted(data.deletedQuoteNo);
+          }
+          refreshVisibleQuotationLists();
+          refreshCountsFromCurrentState();
+        }
+      } catch {
+        // ignore
+      }
+    });
+    eventSource.addEventListener('counter_updated', (e) => {
+      try {
+        const data = JSON.parse(e.data || '{}');
+        if (data.lastQuoteNo !== undefined) {
+          lastKnownQuoteNo = Number(data.lastQuoteNo || 0);
+          setSavedCounter(lastKnownQuoteNo);
           refreshCountsFromCurrentState();
         }
       } catch {
@@ -1807,14 +2324,28 @@
 
   bindHeaderFields();
   renderItems();
-  syncWithServer({ allocateIfNeeded: needsServerAllocation });
+  syncWithServer();
   connectLiveEvents();
 
   window.addEventListener('beforeprint', renderPrintPages);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && currentView === 'editor' && Calc.hasWrittenItem(state.items)) {
+      flushPendingAutoSave({ keepalive: true });
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    if (currentView === 'editor' && Calc.hasWrittenItem(state.items)) {
+      flushPendingAutoSave({ keepalive: true });
+    }
+  });
   window.addEventListener('online', () => {
-    syncWithServer({ allocateIfNeeded: Boolean(state.pendingServerAllocation) });
+    if (!activeSavePromise && !activeDeletePromise) {
+      syncWithServer();
+    }
   });
   window.addEventListener('focus', () => {
-    syncWithServer({ allocateIfNeeded: false });
+    if (!activeSavePromise && !activeDeletePromise) {
+      syncWithServer();
+    }
   });
 })();
