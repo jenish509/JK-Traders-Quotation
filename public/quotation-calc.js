@@ -64,7 +64,7 @@
   }
 
   function buildWhatsAppQuotationText({
-    shopName = 'J K Traders',
+    shopName = 'JK',
     quoteNo = '',
     quoteDate = '',
     customerDetails = '',

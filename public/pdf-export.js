@@ -210,7 +210,7 @@
       // Shop Name
       ctx.fillStyle = '#1e3a8a';
       ctx.font = '800 32px sans-serif';
-      ctx.fillText('J K Traders', padX, y + 60);
+      ctx.fillText('JK', padX, y + 60);
 
       y += 84;
       ctx.strokeStyle = '#e2e8f0';

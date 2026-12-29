@@ -357,7 +357,7 @@
       badge.textContent = 'QUOTATION / ESTIMATE ONLY · NOT AN OFFICIAL BILL';
       const title = document.createElement('h2');
       title.className = 'shop-title';
-      title.textContent = 'J K Traders';
+      title.textContent = 'JK';
       left.appendChild(badge);
       left.appendChild(title);
 
@@ -1348,7 +1348,7 @@
       badge.textContent = 'QUOTATION / ESTIMATE ONLY · NOT AN OFFICIAL BILL';
       const title = document.createElement('h2');
       title.className = 'shop-title';
-      title.textContent = 'J K Traders';
+      title.textContent = 'JK';
       left.appendChild(badge);
       left.appendChild(title);
 
@@ -2234,7 +2234,7 @@
     function triggerPrint() {
       renderPrintPages();
       if (window.AndroidApp && typeof window.AndroidApp.printQuotation === 'function') {
-        window.AndroidApp.printQuotation(`JK-Traders-Quotation-${state.quoteNo}`);
+        window.AndroidApp.printQuotation(`JK-Quotation-${state.quoteNo}`);
       } else {
         window.print();
       }
@@ -2299,8 +2299,8 @@
         return;
       }
 
-      const filename = `JK-Traders-Quotation-${payload.quoteNo}.pdf`;
-      const caption = `Quotation #${payload.quoteNo} - J K Traders (Estimate only, not an official bill). Please check the attached PDF.`;
+      const filename = `JK-Quotation-${payload.quoteNo}.pdf`;
+      const caption = `Quotation #${payload.quoteNo} - JK (Estimate only, not an official bill). Please check the attached PDF.`;
       try {
         const PdfGen = window.QuotationPdf;
         if (!PdfGen || typeof PdfGen.generateQuotationPdfBlob !== 'function') {

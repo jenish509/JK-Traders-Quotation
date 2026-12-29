@@ -402,7 +402,7 @@ class MainActivity : ComponentActivity() {
       pendingInstallApkFile = apkFile
       AlertDialog.Builder(this)
         .setTitle("Allow App Updates")
-        .setMessage("To install updates inside J K Traders, tap Settings, turn on 'Allow from this source', and press Back.")
+        .setMessage("To install updates inside JK, tap Settings, turn on 'Allow from this source', and press Back.")
         .setPositiveButton("Open Settings") { _, _ ->
           try {
             val intent = Intent(
@@ -495,7 +495,7 @@ class MainActivity : ComponentActivity() {
     val items = data.optJSONArray("items") ?: JSONArray()
 
     val outDir = File(cacheDir, "quotations").apply { mkdirs() }
-    val outFile = File(outDir, "JK-Traders-Quotation-$quoteNo.pdf")
+    val outFile = File(outDir, "JK-Quotation-$quoteNo.pdf")
 
     val pdf = PdfDocument()
 
@@ -701,7 +701,7 @@ class MainActivity : ComponentActivity() {
       canvas.drawText(quoteDate, xEnd - 54f, y + 20f, metaDatePaint)
       canvas.drawText("Page $pageNumber of $totalPages", xEnd - 54f, y + 29.5f, pageInfoTextPaint)
 
-      canvas.drawText("J K Traders", padX, y + 24f, shopPaint)
+      canvas.drawText("JK", padX, y + 24f, shopPaint)
       y += 35f
       canvas.drawLine(padX, y, xEnd, y, dividerPaint)
       y += 9f
@@ -863,7 +863,7 @@ class MainActivity : ComponentActivity() {
           Toast.makeText(this@MainActivity, "Print service unavailable on this device", Toast.LENGTH_SHORT).show()
           return@runOnUiThread
         }
-        val cleanName = jobTitle.trim().ifEmpty { "J K Traders Quotation" }
+        val cleanName = jobTitle.trim().ifEmpty { "JK Quotation" }
         val adapter = wv.createPrintDocumentAdapter(cleanName)
         val attrs = PrintAttributes.Builder()
           .setMediaSize(PrintAttributes.MediaSize.ISO_A5)
@@ -889,7 +889,7 @@ class MainActivity : ComponentActivity() {
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(
               Intent.EXTRA_TEXT,
-              "Quotation #$quoteNo - J K Traders (Estimate only, not an official bill)"
+              "Quotation #$quoteNo - JK (Estimate only, not an official bill)"
             )
             if (waDigits.isNotEmpty()) {
               putExtra("jid", "$waDigits@s.whatsapp.net")
